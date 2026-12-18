@@ -3,7 +3,7 @@ name: ravicom-mail
 description: Safely inspect, search, send, organize, and delete messages in a connected Yandex Mail mailbox with the MailPilot MCP tools. Use when the user asks to find, summarize, label by read state, move, send, permanently delete, or preview cleanup of Yandex Mail messages.
 ---
 
-# RAVICOM Mail workflow
+# MailPilot workflow
 
 Use this skill together with a connected **MailPilot для Яндекс.Почты** MCP app. MailPilot is a third-party tool, not an official Yandex application. The skill describes the workflow; the MCP app supplies live mailbox access. If the app or a required tool is unavailable, say so and give setup guidance. Never imply mailbox access just because this skill is installed.
 
@@ -62,7 +62,7 @@ Never guess a `preview_id`, reuse an expired preview, expand its criteria after 
 
 ## User-facing response contract
 
-RAVICOM Mail is a third-party MCP integration, not an official Yandex application. When starting a mailbox operation, briefly state what is being checked and which folder or date range is in scope. Do not expose tokens, passwords, raw IMAP commands, or internal stack traces.
+MailPilot is a third-party MCP integration, not an official Yandex application. When starting a mailbox operation, briefly state what is being checked and which folder or date range is in scope. Do not expose tokens, passwords, raw IMAP commands, or internal stack traces.
 
 - Loading: say that the mailbox is being queried; do not invent progress or counts.
 - Success: lead with the count or outcome, then show folder, sender, date, subject, and the next safe action. Keep long lists collapsed to a short sample and offer narrowing filters.
