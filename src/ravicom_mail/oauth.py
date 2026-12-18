@@ -4,7 +4,7 @@ AUTHORIZE="https://oauth.yandex.com/device/code"
 TOKEN="https://oauth.yandex.com/token"
 class OAuthError(RuntimeError): pass
 
-def request_device_code(client_id,scope="mail:imap_full"):
+def request_device_code(client_id,scope="mail:imap_full mail:smtp"):
     r=httpx.post(AUTHORIZE,data={"client_id":client_id,"scope":scope},timeout=20); r.raise_for_status(); return r.json()
 
 def poll_device_token(client_id,client_secret,device_code,interval=5,expires_in=600):

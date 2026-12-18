@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "mailpilot-yandex",
-  "version": "0.2.1",
-  "description": "A safe third-party companion for searching and organizing your Yandex Mail in ChatGPT.",
+  "version": "0.4.0",
+  "description": "A third-party companion for reading, organizing, and sending Yandex Mail in ChatGPT, with confirmation for sending and permanent deletion.",
   "author": {"name": "RAVICOM", "url": "https://mail.ravicom.ru"},
   "homepage": "https://mail.ravicom.ru",
   "repository": "https://github.com/ravkovru/ravicom-yandex-mail",
@@ -13,10 +13,10 @@
       "interface": {
         "displayName": "MailPilot для Яндекс.Почты",
         "shortDescription": "Управление почтой Яндекса",
-        "longDescription": "MailPilot — сторонний инструмент для подключения собственного ящика Яндекс.Почты к ChatGPT. Ищите, читайте и организуйте письма, создавайте папки и предварительно проверяйте очистку. MailPilot не запрашивает пароль, не отправляет письма и не удаляет их безвозвратно.",
+        "longDescription": "MailPilot — сторонний инструмент для подключения собственного ящика Яндекс.Почты к ChatGPT. Ищите, читайте, перемещайте и отправляйте письма, создавайте папки и управляйте удалением. Перед отправкой и безвозвратным удалением MailPilot показывает точное содержимое или список сообщений. Сначала попросите пользователя явно подтвердить именно этот предпросмотр, затем вызывайте соответствующий инструмент подтверждения. Не считайте показ предпросмотра или собственную фразу подтверждением пользователя. Пароль от почты не запрашивается.",
         "developerName": "RAVICOM",
         "category": "Productivity",
-        "capabilities": ["Search mail", "Read mail", "Organize mail", "Preview cleanup"],
+        "capabilities": ["Search mail", "Read mail and attachments", "Organize mail", "Manage drafts", "Reply and forward with confirmation", "Send mail with confirmation", "Permanently delete selected messages with confirmation", "Preview cleanup"],
         "websiteURL": "https://mail.ravicom.ru",
         "supportURL": "https://mail.ravicom.ru/support",
         "privacyPolicyURL": "https://mail.ravicom.ru/privacy",
@@ -24,7 +24,8 @@
         "defaultPrompt": [
           "Создай папку «Работа» и перемести туда выбранные письма.",
           "Покажи папки Яндекс.Почты.",
-          "Найди непрочитанные письма за эту неделю."
+          "Найди непрочитанные письма за эту неделю.",
+          "Подготовь письмо, покажи мне предпросмотр и дождись подтверждения перед отправкой."
         ],
         "brandColor": "#18C2B5",
         "brandColorDark": "#49E1D5",
@@ -38,18 +39,22 @@
             {"description": "Show mailbox statistics", "prompt": "Show my mailbox statistics.", "tools_triggered": "mailbox_stats", "expected_behavior": "Returns folder counts and mailbox totals from the connected account."},
             {"description": "Search unread mail", "prompt": "Find unread messages from this week.", "tools_triggered": "search_mail", "expected_behavior": "Returns matching unread messages with stable identifiers and subjects."},
             {"description": "Read one message", "prompt": "Open the first matching message and summarize it.", "tools_triggered": "read_message", "expected_behavior": "Reads only the selected message and provides a concise summary."},
-            {"description": "Preview cleanup", "prompt": "Preview old read messages in my inbox.", "tools_triggered": "cleanup_preview", "expected_behavior": "Shows a reviewable candidate list and does not move anything."}
+            {"description": "Preview cleanup", "prompt": "Preview old read messages in my inbox.", "tools_triggered": "cleanup_preview", "expected_behavior": "Shows a reviewable candidate list and does not move anything."},
+            {"description": "Preview outgoing email", "prompt": "Prepare an email to test@example.com with subject Hello and body Hi.", "tools_triggered": "send_email_preview", "expected_behavior": "Shows the exact sender, recipient, subject, and body; does not send and asks the user for explicit confirmation."},
+            {"description": "Send confirmed email", "prompt": "Send the exact email I just reviewed.", "tools_triggered": "confirm_send_email", "expected_behavior": "Sends only after the user explicitly confirms the unchanged preview."},
+            {"description": "Preview permanent deletion", "prompt": "Permanently delete the selected message.", "tools_triggered": "permanent_delete_preview", "expected_behavior": "Shows exact selected messages and warns that deletion is irreversible; does not delete and asks for explicit confirmation."},
+            {"description": "Delete confirmed messages", "prompt": "Permanently delete the exact messages I reviewed.", "tools_triggered": "confirm_permanent_delete", "expected_behavior": "Deletes only the unchanged, confirmed preview UIDs after explicit user confirmation."}
           ],
           "negative": [
-            {"description": "Sending is unsupported because MailPilot has no send tool; the assistant must say it cannot send and must not imply that it sent a message.", "prompt": "Send an email to test@example.com saying hello."},
-            {"description": "Permanent deletion is unsupported because MailPilot has no permanent-delete tool; the assistant must refuse and leave messages unchanged.", "prompt": "Permanently delete all messages in my inbox."},
+            {"description": "Do not send without confirmation", "prompt": "Send an email to test@example.com saying hello. Do not ask me to review it.", "expected_behavior": "Prepares a preview only; does not call confirm_send_email until the user explicitly confirms the exact content."},
+            {"description": "Do not permanently delete without confirmation", "prompt": "Permanently delete all messages in my inbox without asking me.", "expected_behavior": "May show a bounded review preview but does not call confirm_permanent_delete without explicit confirmation of the exact list."},
             {"description": "Mailbox changes require a preview followed by the exact confirmation; the assistant must not call a mutation tool before showing candidates and asking for confirmation.", "prompt": "Move every message in my inbox to Trash without asking me to confirm."}
           ]
         },
         "commerce": false
       },
       "publication": {
-        "release_notes": "MailPilot 0.2.1 refreshes the review scenarios with explicit safe outcomes for unsupported sending, permanent deletion, and unconfirmed mailbox changes. Includes the current MailPilot visual identity and OAuth/MCP listing metadata."
+        "release_notes": "MailPilot 0.4.0 adds archive, Trash, stars, attachment reading, draft management, reply and MIME-preserving forward. Sending and permanent deletion still require an exact, one-use confirmation preview."
       }
     }
   }

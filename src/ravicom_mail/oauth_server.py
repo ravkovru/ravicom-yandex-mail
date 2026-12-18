@@ -23,7 +23,7 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 YANDEX_AUTHORIZE = "https://oauth.yandex.com/authorize"
 YANDEX_TOKEN = "https://oauth.yandex.com/token"
-MAIL_SCOPE = "mail:imap_full"
+MAIL_SCOPE = "mail:imap_full mail:smtp"
 
 
 def _hash(value: str) -> str:
@@ -65,7 +65,8 @@ class OAuthStore:
               CREATE TABLE IF NOT EXISTS mailboxes (
                 subject TEXT PRIMARY KEY, email TEXT NOT NULL,
                 access_token BLOB NOT NULL, refresh_token BLOB,
-                expires_at REAL, created_at REAL NOT NULL
+                expires_at REAL, created_at REAL NOT NULL,
+                yandex_scopes TEXT NOT NULL DEFAULT ''
               );
               CREATE TABLE IF NOT EXISTS auth_codes (token_hash TEXT PRIMARY KEY, body TEXT NOT NULL);
               CREATE TABLE IF NOT EXISTS access_tokens (token_hash TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -75,6 +76,9 @@ class OAuthStore:
                 created_at REAL NOT NULL
               );
             """)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(mailboxes)")}
+            if "yandex_scopes" not in columns:
+                db.execute("ALTER TABLE mailboxes ADD COLUMN yandex_scopes TEXT NOT NULL DEFAULT ''")
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
@@ -108,12 +112,14 @@ class OAuthStore:
         with self.lock, self._db() as db:
             db.execute(f"DELETE FROM {table} WHERE {column}=?", (key,))
 
-    def save_mailbox(self, subject: str, email: str, access: str, refresh: str | None, expires_at: float | None):
+    def save_mailbox(self, subject: str, email: str, access: str, refresh: str | None,
+                     expires_at: float | None, yandex_scopes: list[str] | None = None):
         with self.lock, self._db() as db:
-            db.execute("""INSERT INTO mailboxes(subject,email,access_token,refresh_token,expires_at,created_at)
-              VALUES(?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET email=excluded.email,
-              access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at""",
-              (subject, email, self.encrypt(access), self.encrypt(refresh), expires_at, time.time()))
+            db.execute("""INSERT INTO mailboxes(subject,email,access_token,refresh_token,expires_at,created_at,yandex_scopes)
+              VALUES(?,?,?,?,?,?,?) ON CONFLICT(subject) DO UPDATE SET email=excluded.email,
+              access_token=excluded.access_token,refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,
+              yandex_scopes=excluded.yandex_scopes""",
+              (subject, email, self.encrypt(access), self.encrypt(refresh), expires_at, time.time(), " ".join(yandex_scopes or [])))
 
     def mailbox(self, subject: str):
         with self.lock, self._db() as db:
@@ -121,7 +127,8 @@ class OAuthStore:
         if not row:
             return None
         return {"subject": row["subject"], "email": row["email"], "access_token": self.decrypt(row["access_token"]),
-                "refresh_token": self.decrypt(row["refresh_token"]), "expires_at": row["expires_at"]}
+                "refresh_token": self.decrypt(row["refresh_token"]), "expires_at": row["expires_at"],
+                "yandex_scopes": row["yandex_scopes"].split()}
 
     def save_preview(self, preview_id: str, subject: str, data: dict[str, Any]):
         with self.lock, self._db() as db:
@@ -174,7 +181,9 @@ class YandexOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
             client_state=params.state, code_challenge=params.code_challenge,
             scopes=requested, resource=params.resource, expires_at=time.time() + 600,
         )
-        self.store.put_json("pending", state, asdict(pending))
+        pending_data = asdict(pending)
+        pending_data["yandex_scopes"] = MAIL_SCOPE.split()
+        self.store.put_json("pending", state, pending_data)
         query = urlencode({
             "response_type": "code", "client_id": self.client_id,
             "redirect_uri": self.base_url + "/oauth/yandex/callback", "scope": MAIL_SCOPE,
@@ -213,7 +222,8 @@ class YandexOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
         if len(email) > 254 or "@" not in email or any(c in email for c in "\r\n\x00"):
             raise ValueError("Enter a valid Yandex mailbox address.")
         subject = secrets.token_urlsafe(24)
-        self.store.save_mailbox(subject, email, data["yandex_access"], data.get("yandex_refresh"), data.get("yandex_expires_at"))
+        self.store.save_mailbox(subject, email, data["yandex_access"], data.get("yandex_refresh"),
+                                data.get("yandex_expires_at"), data.get("yandex_scopes", []))
         code = secrets.token_urlsafe(32)
         auth = AuthorizationCode(
             code=code, scopes=data["scopes"], expires_at=time.time() + 300,
@@ -284,6 +294,7 @@ class YandexOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Re
                 raise ValueError("Yandex authorization expired; reconnect this mailbox.")
             data = response.json()
             self.store.save_mailbox(subject, mailbox["email"], data["access_token"],
-                data.get("refresh_token", mailbox["refresh_token"]), time.time() + int(data.get("expires_in", 31536000)))
+                data.get("refresh_token", mailbox["refresh_token"]),
+                time.time() + int(data.get("expires_in", 31536000)), mailbox["yandex_scopes"])
             mailbox = self.store.mailbox(subject)
         return mailbox

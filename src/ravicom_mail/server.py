@@ -6,8 +6,10 @@ import html
 import os
 import re
 import time
+from threading import RLock
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
+from email.utils import getaddresses
 
 import httpx
 from dotenv import load_dotenv
@@ -19,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from . import imap_client as mail
+from . import smtp_client
 from .oauth_server import OAuthStore, YandexOAuthProvider
 
 load_dotenv()
@@ -27,6 +30,9 @@ _store: OAuthStore | None = None
 _provider: YandexOAuthProvider | None = None
 _local_previews: dict[str, dict] = {}
 _local_security_previews: dict[str, dict] = {}
+_pending_sends: dict[str, dict] = {}
+_pending_deletions: dict[str, dict] = {}
+_pending_action_lock = RLock()
 
 
 def _mailbox_credentials() -> tuple[str | None, str | None]:
@@ -52,7 +58,7 @@ def _mailbox_credentials() -> tuple[str | None, str | None]:
         data = response.json()
         _store.save_mailbox(token.subject, row["email"], data["access_token"],
                             data.get("refresh_token", row["refresh_token"]),
-                            time.time() + int(data.get("expires_in", 3600)))
+                            time.time() + int(data.get("expires_in", 3600)), row["yandex_scopes"])
         row = _store.mailbox(token.subject)
     return row["email"], row["access_token"]
 
@@ -67,6 +73,51 @@ def _require_manage():
     token = get_access_token()
     if token is not None and "mail:manage" not in token.scopes:
         raise PermissionError("This action requires the mail:manage permission. Reconnect and approve it in ChatGPT.")
+
+
+def _require_yandex_scope(scope: str) -> None:
+    token = get_access_token()
+    if token is None:
+        return
+    row = _store.mailbox(token.subject) if _store and token.subject else None
+    if not row or scope not in row.get("yandex_scopes", []):
+        raise RuntimeError(
+            f"This Yandex connection lacks {scope}. Add that permission to the Yandex OAuth app, "
+            "then reconnect the mailbox and approve the new access."
+        )
+
+
+def _action_owner() -> str:
+    token = get_access_token()
+    if token is not None:
+        if not token.subject:
+            raise RuntimeError("Mailbox connection is unavailable; reconnect Yandex Mail")
+        return token.subject
+    return "local"
+
+
+def _new_preview_id() -> str:
+    return hashlib.sha256(os.urandom(32)).hexdigest()[:24]
+
+
+def _prune_action_previews(except_preview_id: str | None = None) -> None:
+    with _pending_action_lock:
+        for storage in (_pending_sends, _pending_deletions):
+            for key in [key for key, value in storage.items()
+                        if key != except_preview_id and time.time() - value["created"] > 900]:
+                storage.pop(key, None)
+
+
+def _take_action_preview(storage: dict[str, dict], preview_id: str, owner: str) -> dict:
+    _prune_action_previews(preview_id)
+    with _pending_action_lock:
+        plan = storage.get(preview_id)
+        if not plan or plan.get("owner") != owner:
+            raise ValueError("Preview missing or belongs to another user; create a new preview")
+        if time.time() - plan["created"] > 900:
+            storage.pop(preview_id, None)
+            raise ValueError("Preview expired; create a new preview")
+        return storage.pop(preview_id)
 
 
 def _run(fn):
@@ -109,9 +160,11 @@ def mailbox_stats() -> dict:
 
 def search_mail(folder: str = "INBOX", from_addr: str | None = None, subject: str | None = None,
                 since: str | None = None, before: str | None = None,
-                unread: bool | None = None, limit: int = 50) -> list[dict]:
-    """Search by folder, sender, subject, dates (DD-Mon-YYYY), and read state."""
-    return _run(lambda c: mail.search(c, folder, from_addr, subject, since, before, unread, limit))
+                unread: bool | None = None, limit: int = 50, to_addr: str | None = None,
+                text: str | None = None, starred: bool | None = None) -> list[dict]:
+    """Search by folder, sender, recipient, subject, text, dates, read and starred state."""
+    return _run(lambda c: mail.search(c, folder, from_addr, subject, since, before, unread, limit,
+                                      to_addr, text, starred))
 
 
 def read_message(folder: str, uid: str) -> dict:
@@ -135,6 +188,244 @@ def move_messages(source_folder: str, destination_folder: str, uids: list[str]) 
     """Move messages between folders."""
     _require_manage()
     return _run(lambda c: mail.move(c, source_folder, destination_folder, uids))
+
+
+def archive_messages(folder: str, uids: list[str]) -> dict:
+    """Move selected messages to the mailbox's Archive folder."""
+    _require_manage()
+    return _run(lambda c: mail.move_to_special(c, folder, uids, "archive"))
+
+
+def trash_messages(folder: str, uids: list[str]) -> dict:
+    """Move selected messages to Trash; they can be restored later."""
+    _require_manage()
+    return _run(lambda c: mail.move_to_special(c, folder, uids, "trash"))
+
+
+def star_messages(folder: str, uids: list[str]) -> dict:
+    """Mark selected messages as starred."""
+    _require_manage()
+    return _run(lambda c: mail.set_starred(c, folder, uids, True))
+
+
+def unstar_messages(folder: str, uids: list[str]) -> dict:
+    """Remove the starred flag from selected messages."""
+    _require_manage()
+    return _run(lambda c: mail.set_starred(c, folder, uids, False))
+
+
+def read_attachment(folder: str, uid: str, part_index: int) -> dict:
+    """Read one attachment up to 256 KiB as base64; indices follow read_message.attachments."""
+    return _run(lambda c: mail.read_attachment(c, folder, uid, part_index))
+
+
+def list_drafts(limit: int = 50) -> list[dict]:
+    """List saved messages in the mailbox's Drafts folder."""
+    return _run(lambda c: mail.search(c, mail.special_folder(c, "drafts"), limit=limit))
+
+
+def create_draft(to: list[str], subject: str, body: str,
+                 cc: list[str] | None = None, bcc: list[str] | None = None) -> dict:
+    """Save an unsent message to the mailbox's Drafts folder."""
+    _require_manage()
+    sender, _ = _mailbox_credentials()
+    return _run(lambda c: mail.create_draft(c, sender, to, subject, body, cc, bcc))
+
+
+def read_draft(uid: str) -> dict:
+    """Read an unsent plain-text draft and its content fingerprint."""
+    return _run(lambda c: mail.read_draft(c, uid))
+
+
+def update_draft(uid: str, expected_sha256: str, to: list[str], subject: str, body: str,
+                 cc: list[str] | None = None, bcc: list[str] | None = None) -> dict:
+    """Replace a draft only if it still matches the previously read fingerprint."""
+    _require_manage()
+    sender, _ = _mailbox_credentials()
+    def update(client):
+        snapshot = mail.read_draft(client, uid)
+        if snapshot["sha256"] != expected_sha256 or snapshot["sender"].casefold() != sender.casefold():
+            raise ValueError("Draft changed or belongs to another sender; read it again")
+        return mail.update_draft(client, snapshot, sender, to, subject, body, cc, bcc)
+    return _run(update)
+
+
+def trash_draft(uid: str, expected_sha256: str) -> dict:
+    """Move a reviewed draft to Trash only if its content is unchanged."""
+    _require_manage()
+    def trash(client):
+        snapshot = mail.read_draft(client, uid)
+        if snapshot["sha256"] != expected_sha256:
+            raise ValueError("Draft changed since review; read it again")
+        return mail.move_to_special(client, snapshot["folder"], [uid], "trash")
+    return _run(trash)
+
+
+def send_draft_preview(uid: str) -> dict:
+    """Preview an exact saved draft before sending it."""
+    snapshot = _run(lambda c: mail.read_draft(c, uid))
+    sender, _ = _mailbox_credentials()
+    if snapshot["sender"].casefold() != sender.casefold():
+        raise ValueError("Draft sender does not match the connected mailbox")
+    preview = send_email_preview(snapshot["to"], snapshot["subject"], snapshot["body"],
+                                 snapshot["cc"], snapshot["bcc"])
+    with _pending_action_lock:
+        _pending_sends[preview["preview_id"]]["draft"] = snapshot
+    return {**preview, "draft_uid": uid, "draft_folder": snapshot["folder"]}
+
+
+def reply_email_preview(folder: str, uid: str, body: str, reply_all: bool = False) -> dict:
+    """Preview a reply with quoted source text and standard threading headers."""
+    original = _run(lambda c: mail.read_message(c, folder, uid, peek=True))
+    sender, _ = _mailbox_credentials()
+    target = original.get("Reply-To") or original.get("From", "")
+    recipients = smtp_client._addresses([address for _, address in getaddresses([target])], "To")
+    if not recipients:
+        raise ValueError("The original message has no valid reply address")
+    cc = []
+    if reply_all:
+        others = [address for _, address in getaddresses(
+            [original.get("To", ""), original.get("Cc", "")])]
+        cc = [address for address in smtp_client._addresses(others, "Cc")
+              if address.casefold() != sender.casefold()
+              and address.casefold() not in {item.casefold() for item in recipients}]
+    subject = original.get("Subject", "")
+    if not subject.lower().startswith("re:"):
+        subject = f"Re: {subject}"
+    quoted = "\n".join("> " + line for line in original.get("text", "").splitlines())
+    full_body = body + ("\n\n" + quoted if quoted else "")
+    preview = send_email_preview(recipients, subject, full_body, cc=cc)
+    message_id = original.get("Message-ID", "").strip()
+    if message_id and not any(c in message_id for c in "\r\n\x00"):
+        with _pending_action_lock:
+            _pending_sends[preview["preview_id"]]["reply_headers"] = {
+                "in_reply_to": message_id, "references": message_id}
+    return {**preview, "reply_to_uid": uid, "reply_to_folder": folder}
+
+
+def forward_email_preview(folder: str, uid: str, to: list[str], body: str = "") -> dict:
+    """Preview a forward that attaches the exact original MIME message."""
+    snapshot = _run(lambda c: mail.raw_message_snapshot(c, folder, uid))
+    original = mail.message_details(snapshot["raw"])
+    subject = original.get("Subject", "")
+    if not subject.lower().startswith("fwd:"):
+        subject = f"Fwd: {subject}"
+    forwarded = (f"Original message attached as forwarded.eml\n"
+                 f"From: {original.get('From', '')}\nDate: {original.get('Date', '')}\n"
+                 f"Subject: {original.get('Subject', '')}")
+    preview = send_email_preview(to, subject, body + ("\n\n" if body else "") + forwarded)
+    original_size = len(snapshot["raw"])
+    snapshot.pop("raw")
+    with _pending_action_lock:
+        _pending_sends[preview["preview_id"]]["forward"] = snapshot
+    return {**preview, "forwarded_uid": uid, "forwarded_folder": folder,
+            "original_sha256": snapshot["sha256"],
+            "original_size": original_size,
+            "original_attachments": original["attachments"],
+            "attachments_forwarded": True}
+
+
+def send_email_preview(to: list[str], subject: str, body: str,
+                       cc: list[str] | None = None, bcc: list[str] | None = None) -> dict:
+    """Prepare a complete email preview. This does not send anything."""
+    sender, _ = _mailbox_credentials()
+    # Normalize one address per entry so the preview matches the SMTP recipients.
+    to = smtp_client._addresses(to, "To")
+    cc = smtp_client._addresses(cc, "Cc")
+    bcc = smtp_client._addresses(bcc, "Bcc")
+    if not to:
+        raise ValueError("At least one To recipient is required")
+    if len(to) + len(cc) + len(bcc) > 50:
+        raise ValueError("A message can have at most 50 recipients")
+    if not isinstance(subject, str) or not subject.strip() or any(c in subject for c in "\r\n\x00"):
+        raise ValueError("Subject must be non-empty and cannot contain line breaks")
+    if len(subject) > 998:
+        raise ValueError("Subject must be 998 characters or fewer")
+    if not isinstance(body, str) or not body.strip() or "\x00" in body:
+        raise ValueError("Message body must be non-empty")
+    if len(body) > 100_000:
+        raise ValueError("Message body must be 100,000 characters or fewer")
+    preview_id = _new_preview_id()
+    plan = {"owner": _action_owner(), "sender": sender, "to": to, "cc": cc,
+            "bcc": bcc, "subject": subject, "body": body, "created": time.time()}
+    with _pending_action_lock:
+        _prune_action_previews()
+        _pending_sends[preview_id] = plan
+    return {"preview_id": preview_id, "from": sender, "to": plan["to"], "cc": plan["cc"],
+            "bcc": plan["bcc"], "subject": subject, "body": body,
+            "required_confirmation": f"SEND EMAIL {preview_id}", "expires_in_seconds": 900,
+            "sent": False}
+
+
+def confirm_send_email(preview_id: str, confirmation: str) -> dict:
+    """Send the preview only after the user explicitly replies with its exact required_confirmation phrase."""
+    if confirmation != f"SEND EMAIL {preview_id}":
+        raise ValueError(f"Explicit confirmation required: SEND EMAIL {preview_id}")
+    _require_manage()
+    owner = _action_owner()
+    plan = _take_action_preview(_pending_sends, preview_id, owner)
+    _require_yandex_scope("mail:smtp")
+    sender, access = _mailbox_credentials()
+    if sender != plan["sender"]:
+        raise ValueError("The connected mailbox changed; create a new email preview")
+    if "draft" in plan:
+        _run(lambda c: mail.verify_draft(c, plan["draft"]))
+    forwarded_message = None
+    if "forward" in plan:
+        forwarded_message = _run(lambda c: mail.verify_raw_message(c, plan["forward"]))
+    if not access:
+        access = mail.access_token()
+    reply_headers = plan.get("reply_headers", {})
+    if forwarded_message is not None:
+        reply_headers["forwarded_message"] = forwarded_message
+    result = smtp_client.send_message(sender, access, plan["to"], plan["subject"], plan["body"],
+                                      plan["cc"], plan["bcc"], **reply_headers)
+    if result["refused_recipients"]:
+        return {"sent": False, "partially_sent": bool(result["accepted_recipients"]),
+                "accepted_recipients": result["accepted_recipients"],
+                "refused_recipients": result["refused_recipients"],
+                "message": ("Some recipients were accepted and others refused; do not retry automatically."
+                            if result["accepted_recipients"] else "SMTP refused all recipients.")}
+    if "draft" in plan:
+        try:
+            _run(lambda c: mail.remove_draft(c, plan["draft"]))
+        except Exception:
+            return {"sent": True, "accepted_recipients": result["accepted_recipients"],
+                    "draft_removed": False,
+                    "message": "Message was sent, but the saved draft may remain. Inspect Drafts; do not resend."}
+        return {"sent": True, "accepted_recipients": result["accepted_recipients"],
+                "draft_removed": True}
+    return {"sent": True, "accepted_recipients": result["accepted_recipients"]}
+
+
+def permanent_delete_preview(folder: str, uids: list[str]) -> dict:
+    """Show and fingerprint exact messages, warn that deletion is irreversible, and ask the user to confirm."""
+    if not 1 <= len(uids) <= 100:
+        raise ValueError("Select between 1 and 100 message UIDs")
+    plan = _run(lambda c: mail.preview_permanent_delete(c, folder, uids))
+    preview_id = _new_preview_id()
+    stored = {**plan, "owner": _action_owner(), "created": time.time()}
+    with _pending_action_lock:
+        _prune_action_previews()
+        _pending_deletions[preview_id] = stored
+    visible_messages = [{key: value for key, value in item.items() if key != "header_sha256"}
+                        for item in plan["messages"]]
+    return {"preview_id": preview_id, "folder": folder, "count": len(visible_messages),
+            "messages": visible_messages,
+            "warning": "This permanently deletes the selected messages and cannot be undone.",
+            "required_confirmation": f"PERMANENTLY DELETE {preview_id}",
+            "expires_in_seconds": 900, "deleted": False}
+
+
+def confirm_permanent_delete(preview_id: str, confirmation: str) -> dict:
+    """Delete only after the user explicitly replies with the preview's exact required_confirmation phrase."""
+    if confirmation != f"PERMANENTLY DELETE {preview_id}":
+        raise ValueError(f"Explicit confirmation required: PERMANENTLY DELETE {preview_id}")
+    _require_manage()
+    owner = _action_owner()
+    plan = _take_action_preview(_pending_deletions, preview_id, owner)
+    result = _run(lambda c: mail.permanently_delete(c, plan))
+    return {**result, "permanently_deleted": True}
 
 
 def cleanup_preview(folder: str = "INBOX", older_than_days: int = 365, limit: int = 500) -> dict:
@@ -218,7 +509,7 @@ def security_scan_preview(limit: int = 200) -> dict:
             for summary in messages:
                 if len(candidates) >= limit:
                     break
-                full = mail.read_message(client, name, summary["uid"])
+                full = mail.read_message(client, name, summary["uid"], peek=True)
                 scanned += 1
                 reasons = _security_reasons(full)
                 if reasons:
@@ -284,9 +575,13 @@ def _new_mcp(remote: bool = False) -> FastMCP:
             ),
         }
     server = FastMCP("MailPilot for Yandex Mail", **kwargs)
-    for tool in (list_folders, create_folder, mailbox_stats, search_mail, read_message, mark_read,
-                 mark_unread, move_messages, cleanup_preview, execute_cleanup, security_scan_preview,
-                 execute_security_move):
+    for tool in (list_folders, create_folder, mailbox_stats, search_mail, read_message, read_attachment,
+                 list_drafts, create_draft, read_draft, update_draft, trash_draft, send_draft_preview,
+                 reply_email_preview, forward_email_preview,
+                 mark_read, mark_unread, move_messages, archive_messages, trash_messages,
+                 star_messages, unstar_messages, send_email_preview, confirm_send_email,
+                 permanent_delete_preview, confirm_permanent_delete, cleanup_preview, execute_cleanup,
+                 security_scan_preview, execute_security_move):
         server.add_tool(tool)
     return server
 
@@ -332,7 +627,7 @@ def create_http_app():
         safe_state = html.escape(state, quote=True)
         return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Connect Yandex Mail</title><main style="font:16px system-ui;max-width:440px;margin:12vh auto;padding:24px">
-<h1>Connect Yandex Mail</h1><p>Enter the mailbox address you authorized. This address is used only for IMAP access.</p>
+<h1>Connect Yandex Mail</h1><p>Enter the mailbox address you authorized. This address is used for IMAP and SMTP mail access.</p>
 <form method="post"><input type="hidden" name="state" value="{safe_state}">
 <label>Yandex mailbox<input name="email" type="email" autocomplete="email" required style="display:block;width:100%;padding:12px;margin:8px 0 16px"></label>
 <button style="padding:12px 18px">Continue to ChatGPT</button></form></main>""")
@@ -349,11 +644,11 @@ def create_http_app():
         return HTMLResponse(f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>MailPilot Privacy Policy</title>
 <main style="font:16px/1.6 system-ui;max-width:760px;margin:48px auto;padding:0 20px">
-<h1>MailPilot Privacy Policy</h1><p>Effective date: 22 October 2026</p>
+<h1>MailPilot Privacy Policy</h1><p>Effective date: 25 November 2026</p>
 <p>MailPilot is a third-party MCP service that lets a user connect their own Yandex Mail account to ChatGPT. The service processes mailbox requests only to provide the tools selected by the user.</p>
 <h2>Information processed</h2><p>When you connect, the service receives Yandex OAuth access and refresh tokens, the mailbox address you enter, and OAuth connection metadata. When you use a tool, the service temporarily processes the messages and mailbox information needed to answer that request. Message bodies are not written to the service database. A cleanup preview stores folder names and message UIDs until used or the connection is revoked; the preview can only be executed for 15 minutes.</p>
-<h2>How information is used and shared</h2><p>OAuth tokens are encrypted in the service database and used only to access the connected mailbox through Yandex IMAP. Mailbox content returned by a tool is sent to ChatGPT to fulfill your request and is subject to the data handling terms and settings of your ChatGPT account. MailPilot does not sell mailbox data, use it for advertising, send messages, or permanently delete messages.</p>
-<h2>Retention and deletion</h2><p>Mailbox tokens and address are retained while the connection is active. Disconnect or revoke RAVICOM Mail in ChatGPT to delete the connection's tokens, address, and pending cleanup previews. Expired previews are unusable after 15 minutes. Operational security logs may contain request metadata, but should not include message bodies or OAuth secrets.</p>
+<h2>How information is used and shared</h2><p>OAuth tokens are encrypted in the service database and used only to access the connected mailbox through Yandex IMAP and SMTP. Mailbox content returned by a tool is sent to ChatGPT to fulfill your request and is subject to the data handling terms and settings of your ChatGPT account. MailPilot sends a message only after you review and explicitly confirm its exact preview. It permanently deletes messages only after you review and confirm the exact selected list.</p>
+<h2>Retention and deletion</h2><p>Mailbox tokens and address are retained while the connection is active. Pending send and permanent-delete previews contain message details in service process memory only, are scoped to the account that created them, and expire after 15 minutes or when used; they are not written to the database. Cleanup previews store folder names and message UIDs in the service database until used, expired, or the connection is revoked. Disconnect or revoke RAVICOM Mail in ChatGPT to delete the connection's tokens, address, and database previews. Operational security logs may contain request metadata, but should not include message bodies or OAuth secrets.</p>
 <h2>Your choices and contact</h2><p>You can decline authorization or disconnect at any time. For privacy questions or deletion requests, contact <a href="mailto:{contact}">{contact}</a>.</p>
 <h2>Security and changes</h2><p>The service uses HTTPS in hosted deployments and encrypts stored Yandex tokens. This policy may be updated as the service changes; the effective date above will be revised when material changes are made.</p>
 </main></html>""")
@@ -363,10 +658,10 @@ def create_http_app():
         return HTMLResponse("""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>MailPilot Terms</title>
 <main style="font:16px/1.6 system-ui;max-width:760px;margin:48px auto;padding:0 20px">
-<h1>MailPilot Terms of Service</h1><p>Effective date: 22 October 2026</p>
+<h1>MailPilot Terms of Service</h1><p>Effective date: 25 November 2026</p>
 <p>MailPilot is an optional third-party tool that connects your own Yandex Mail account to ChatGPT through an authenticated MCP service.</p>
 <h2>Acceptable use</h2><p>You may use the service only with a mailbox you control or are authorized to manage. You are responsible for reviewing tool requests and confirming mailbox changes.</p>
-<h2>Service limits</h2><p>The service is provided as an evolving product and may be unavailable during maintenance. It does not send mail or permanently delete messages. Cleanup actions move messages to Trash only after an explicit confirmation.</p>
+<h2>Service limits</h2><p>The service is provided as an evolving product and may be unavailable during maintenance. Mail sending and permanent deletion are available only with explicit confirmation of the exact preview. Cleanup actions move messages to Trash only after a separate explicit confirmation.</p>
 <h2>Third-party services</h2><p>Yandex Mail and ChatGPT are separate services with their own terms, privacy policies, and availability. You must follow their rules when using RAVICOM Mail.</p>
 <h2>Changes and contact</h2><p>We may update these terms as the service changes. Material changes will be reflected in the effective date. For support, use the support page or the privacy contact shown there.</p>
 </main></html>""")

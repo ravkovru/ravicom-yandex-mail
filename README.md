@@ -1,18 +1,18 @@
 # MailPilot для Яндекс.Почты
 
-MailPilot connects ChatGPT to Yandex Mail through MCP, IMAP over TLS, and OAuth/XOAUTH2. Это сторонний инструмент RAVICOM, не официальное приложение Яндекса. Он никогда не принимает пароль от почты, не отправляет письма и не удаляет их безвозвратно. Очистка сначала показывает кандидатов, а затем перемещает их в Корзину только после отдельного подтверждения.
+MailPilot connects ChatGPT to Yandex Mail through MCP, IMAP/SMTP over TLS, and OAuth/XOAUTH2. Это сторонний инструмент RAVICOM, не официальное приложение Яндекса. Он не принимает пароль от почты. Отправка и безвозвратное удаление доступны только после отдельного подтверждения точного содержимого письма или списка выбранных сообщений.
 
 ## Platform and interface boundary
 
 This project is a hosted MCP integration consumed through ChatGPT's native app interface; it is not a Chrome, Safari, or Firefox extension and does not contain a separate browser UI. The visual shell, keyboard navigation, focus treatment, and responsive layout are provided by the host ChatGPT client. MailPilot controls the mailbox workflow and response content only, and always identifies itself as a third-party Yandex Mail tool. A standalone browser extension would require a separate frontend target, extension manifest, and an explicitly chosen browser permission model.
 
-The repository supports local single-user development and a hosted per-user OAuth mode. Hosted mode gives every ChatGPT user their own Yandex authorization; Yandex tokens are encrypted at rest and cleanup confirmations are isolated by account. A public listing also requires an HTTPS domain, privacy policy, verified publisher identity, and OpenAI app review; deployment and listing are not automatic.
+The repository supports local single-user development and a hosted per-user OAuth mode. Hosted mode gives every ChatGPT user their own Yandex authorization; Yandex tokens are encrypted at rest and pending send/delete confirmations are isolated by account and held in process memory for up to 15 minutes. A public listing also requires an HTTPS domain, privacy policy, verified publisher identity, and OpenAI app review; deployment and listing are not automatic.
 
 ## Setup
 
-Requires Python 3.11+ and an IMAP-enabled Yandex mailbox.
+Requires Python 3.11+ and a Yandex mailbox with IMAP and SMTP access enabled.
 
-1. Create an OAuth application at [oauth.yandex.com](https://oauth.yandex.com/). Select a mail-client application and grant `mail:imap_full` (folder access, reading, flags, and moves). Keep the client secret private.
+1. Create or update an OAuth application at [oauth.yandex.com](https://oauth.yandex.com/). Select a mail-client application and grant both `mail:imap_full` (IMAP read/write) and `mail:smtp` (SMTP sending). Keep the client secret private. In Yandex Mail settings, enable IMAP and OAuth tokens for mail clients.
 2. Copy `.env.example` to `.env`; set `YANDEX_CLIENT_ID`, `YANDEX_CLIENT_SECRET`, and `YANDEX_EMAIL` to the application credentials and mailbox address.
 3. Run `python -m pip install -e '.[test]'`.
 4. Run `python scripts/oauth_device_flow.py`; open the shown Yandex verification page and enter the one-time code. Copy the resulting access token into `YANDEX_ACCESS_TOKEN` in `.env`. The token is only read into process memory by the server; protect `.env` and never commit/share it. Repeat authorization if it expires.
@@ -20,13 +20,23 @@ Requires Python 3.11+ and an IMAP-enabled Yandex mailbox.
 
 OAuth device authorization availability depends on Yandex application settings/account. If device code flow is unavailable, complete Yandex's supported OAuth authorization flow in the browser and supply its access token through `YANDEX_ACCESS_TOKEN`; the IMAP XOAUTH2 integration is unchanged.
 
+Existing hosted connections created before MailPilot 0.3.0 do not include the new `mail:smtp` permission. Add that right to the Yandex OAuth app and reconnect the mailbox once; the server identifies old connections and asks for this reconnect. For local mode, run the device authorization script again after adding the permission and replace `YANDEX_ACCESS_TOKEN`. The MCP permission `mail:manage` is still required for confirmed send/delete actions.
+
 ## MCP tools
 
-`list_folders`, `create_folder`, `mailbox_stats`, `search_mail`, `read_message`, `mark_read`, `mark_unread`, `move_messages`, `cleanup_preview`, `execute_cleanup`, `security_scan_preview`, `execute_security_move`.
+`list_folders`, `create_folder`, `mailbox_stats`, `search_mail`, `read_message`, `read_attachment`, `list_drafts`, `create_draft`, `read_draft`, `update_draft`, `trash_draft`, `send_draft_preview`, `reply_email_preview`, `forward_email_preview`, `mark_read`, `mark_unread`, `star_messages`, `unstar_messages`, `move_messages`, `archive_messages`, `trash_messages`, `send_email_preview`, `confirm_send_email`, `permanent_delete_preview`, `confirm_permanent_delete`, `cleanup_preview`, `execute_cleanup`, `security_scan_preview`, `execute_security_move`.
+
+`archive_messages` and `trash_messages` use the mailbox's advertised Archive and Trash folders; if the server does not expose a matching folder, they fail without moving messages. `star_messages` and `unstar_messages` change the IMAP Flagged state. `read_attachment` uses the zero-based index from `read_message.attachments`, returns base64 content, and limits each response to 256 KiB. `create_draft` saves an unsent plain-text message in the server's Drafts folder; `list_drafts` and `read_draft` find and inspect it. `update_draft` requires the SHA-256 fingerprint returned by `read_draft` and rejects a changed draft. For an existing draft, call `send_draft_preview`, show the exact preview, and call `confirm_send_email` only after the user replies with its confirmation phrase. The server verifies the draft again before SMTP. If SMTP succeeds but draft removal fails, it reports the message as sent and warns that the saved draft may remain. Rich-content drafts and drafts with attachments must be sent in the mail client. These tools use folder-scoped UIDs. Unlike Gmail, this IMAP/SMTP integration does not expose Gmail label colors, Gmail thread IDs, or Gmail draft IDs.
+
+To send, call `send_email_preview` first. Show the complete From/To/Cc/Bcc, subject, and body to the user, then ask them to reply with the returned exact confirmation phrase. Call `confirm_send_email` only after that explicit reply. A changed draft requires a new preview. SMTP partial acceptance is reported as partial; do not retry automatically.
+
+For replies, `reply_email_preview` prepares a quoted plain-text reply and sets `In-Reply-To` and `References` from the original message. For forwarding, `forward_email_preview` attaches the exact original MIME message as `forwarded.eml` (`message/rfc822`), preserving its attachments and rich content. It shows the original sender, date, subject, attachment metadata, size, and SHA-256 in the preview, then rechecks UIDVALIDITY and content hash before SMTP. Originals larger than 10 MB are refused. Both previews require `confirm_send_email` after the same explicit confirmation flow.
+
+For permanent deletion, obtain UIDs from `search_mail`, show the exact selected message list using `permanent_delete_preview`, warn that deletion cannot be undone, and ask the user to reply with its exact confirmation phrase. Call `confirm_permanent_delete` only after that reply. The preview expires after 15 minutes and is bound to one account. The server rechecks folder UIDVALIDITY and message headers immediately before deletion and fails closed if the server lacks UIDPLUS support. No real mailbox is used by tests.
 
 `security_scan_preview` is a no-change triage pass. It reads message headers, text and attachment metadata, flags risky extensions, IDN/HTTP links and urgent credential requests, and returns a short-lived preview. It does **not** claim antivirus or public-reputation coverage. `execute_security_move` requires the exact confirmation `MOVE SECURITY MATCHES TO SPAM` and moves only the preview's candidates to `Spam`.
 
-Search dates use IMAP format such as `01-Jan-2025`; IDs are folder-scoped IMAP UIDs. Results are capped at 200 and cleanup previews at 500. A preview expires after 15 minutes and can be executed once with exact confirmation `MOVE TO TRASH`. The server never exposes permanent deletion.
+Search supports sender, recipient, subject, text, read state, starred state, and dates in IMAP format such as `01-Jan-2025`; IDs are folder-scoped IMAP UIDs. Results are capped at 200, permanent-delete previews at 100, and cleanup previews at 500. Every destructive preview expires after 15 minutes and can be executed once. Cleanup still moves messages to Trash only after exact confirmation `MOVE TO TRASH`.
 
 ## Hosted public MCP deployment
 
@@ -105,4 +115,4 @@ For hosted OAuth mode, configure the deployment values above and run `docker com
 
 ## Security
 
-The hosted server stores only encrypted Yandex tokens, uses OAuth state/PKCE on the ChatGPT authorization flow, and scopes every connected mailbox to its individual OAuth subject. Mutating mailbox tools require `mail:manage`; all cleanup previews are one-use, expire after 15 minutes, and are scoped to the account that created them. The server intentionally has no permanent-delete or send-mail tool. Before public release, configure a verified domain, rotate the OAuth secret, publish a privacy policy, conduct a security review, and complete OpenAI app review.
+The hosted server stores encrypted Yandex tokens, uses OAuth state/PKCE on the ChatGPT authorization flow, and scopes every connected mailbox to its individual OAuth subject. Mailbox changes require `mail:manage`; Yandex authorization uses `mail:imap_full` for IMAP and `mail:smtp` for SMTP. Pending send/delete confirmations are one-use, expire after 15 minutes, and stay in process memory rather than the database. Sending is through TLS protected Yandex SMTP; deletion uses UID-specific IMAP expunge and is refused when the server cannot safely target only the confirmed UIDs. Before public release, update the hosted privacy/terms pages, configure a verified domain, rotate the OAuth secret, conduct a security review, and complete OpenAI app review.

@@ -1,6 +1,6 @@
 ---
 name: ravicom-mail
-description: Safely inspect, search, sort, and clean a connected Yandex Mail mailbox with the MailPilot MCP tools. Use when the user asks to find, summarize, label by read state, move, or preview cleanup of Yandex Mail messages.
+description: Safely inspect, search, send, organize, and delete messages in a connected Yandex Mail mailbox with the MailPilot MCP tools. Use when the user asks to find, summarize, label by read state, move, send, permanently delete, or preview cleanup of Yandex Mail messages.
 ---
 
 # RAVICOM Mail workflow
@@ -26,7 +26,28 @@ Use this skill together with a connected **MailPilot для Яндекс.Поч�
 
 - Use `mark_read` or `mark_unread` only for message UIDs the user selected or clearly identified.
 - Use `move_messages` only when the user explicitly asks to move those identified messages. State the destination in the confirmation when ambiguity remains.
-- Never use a move to Trash as a substitute for permanent deletion. The MVP does not expose permanent deletion or sending mail.
+- Use `archive_messages` to move selected messages to the server's Archive folder, and `trash_messages` for recoverable deletion. Use `star_messages` or `unstar_messages` only for identified messages.
+- Use `read_attachment` only after `read_message` identifies the requested attachment and its zero-based index. Its base64 content is limited to 256 KiB.
+- Use `create_draft` to save a reviewed unsent plain-text message, and `list_drafts` and `read_draft` to find and inspect saved drafts. `update_draft` requires the fingerprint returned by `read_draft`. For sending a saved draft, use `send_draft_preview`, show the exact content and confirmation phrase, then call `confirm_send_email` only after the user replies with that phrase. Creating or updating a draft does not send it.
+- Never use a move to Trash as a substitute for permanent deletion.
+
+## Send mail
+
+1. Resolve every recipient, subject, and the complete body before sending. Ask about material ambiguity rather than guessing.
+2. Call `send_email_preview` and show the exact From/To/Cc/Bcc, subject, and full body. Do not call the send confirmation tool yet.
+3. Ask the user to explicitly reply with the exact `required_confirmation` phrase from that preview. The original request to draft or send is not confirmation.
+4. Only after the user replies with that exact phrase, call `confirm_send_email` with its `preview_id` and confirmation. If any content or recipient changes, create a new preview and ask again.
+5. Report success only when SMTP confirms it. If SMTP reports partial acceptance or an uncertain outcome, describe the exact result and do not retry automatically.
+
+For a reply or forward, use `reply_email_preview` or `forward_email_preview`, inspect the complete recipients, body, and any original attachment metadata, then follow the same exact confirmation flow with `confirm_send_email`. Forwarding attaches the original message as `forwarded.eml` and refuses originals larger than 10 MB.
+
+## Permanently delete mail
+
+1. Clarify the folder and exact messages. Use folder-scoped UIDs from a fresh `search_mail` result; never apply one folder's UID in another folder.
+2. Call `permanent_delete_preview` for only those UIDs. Show the exact preview list and count, and warn that deletion cannot be undone.
+3. Ask the user to explicitly reply with the exact `required_confirmation` phrase. A broad request such as “delete everything” is not confirmation of a concrete list.
+4. Only after the user replies with that phrase, call `confirm_permanent_delete`. The server rechecks folder UIDVALIDITY and the message headers and refuses if they changed or if safe UID-specific expunge is unavailable.
+5. If the preview expires or verification fails, get a fresh search and preview and ask the user again. Report only the result returned by the server.
 
 ## Safe cleanup workflow
 

@@ -63,11 +63,27 @@ def test_security_scan_flags_dangerous_attachment(monkeypatch):
     monkeypatch.setattr(server, "_run", lambda fn: fn(object()))
     monkeypatch.setattr(server.mail, "folders", lambda _c: [{"name": "INBOX"}])
     monkeypatch.setattr(server.mail, "search", lambda *args, **kwargs: [{"uid": "7", "folder": "INBOX", "subject": "Срочно", "from": "x@example.com"}])
-    monkeypatch.setattr(server.mail, "read_message", lambda *args: {"Message-ID": "<7>", "attachments": [{"filename": "invoice.exe"}], "text": ""})
+    monkeypatch.setattr(server.mail, "read_message", lambda *args, **kwargs: {"Message-ID": "<7>", "attachments": [{"filename": "invoice.exe"}], "text": ""})
     server._local_security_previews.clear()
     result = server.security_scan_preview(limit=10)
     assert result["matches"] == 1
     assert "опасное расширение" in result["messages"][0]["reasons"][0]
+
+
+def test_security_scan_does_not_mark_messages_read(monkeypatch):
+    class Client:
+        def select(self, folder, readonly=False):
+            return "OK", [b"1"]
+
+        def uid(self, command, uid, query):
+            assert (command, uid, query) == ("fetch", "7", "(BODY.PEEK[])")
+            return "OK", [(b"7", b"Subject: Test\r\n\r\nBody")]
+
+    monkeypatch.setattr(server, "_run", lambda fn: fn(Client()))
+    monkeypatch.setattr(server.mail, "folders", lambda _c: [{"name": "INBOX"}])
+    monkeypatch.setattr(server.mail, "search", lambda *args, **kwargs: [{"uid": "7", "folder": "INBOX", "subject": "Test"}])
+    result = server.security_scan_preview(limit=1)
+    assert result["scanned"] == 1
 
 
 def test_security_move_needs_exact_confirmation():
